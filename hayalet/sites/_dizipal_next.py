@@ -156,7 +156,8 @@ class DizipalNextAdapter:
         return Series(name=name, slug=slug, site=self.name,
                       type="Dizi" if is_series else "Film",
                       year=str(year) if year else "",
-                      rating=str(rating) if rating else "")
+                      rating=str(rating) if rating else "",
+                      poster_url=item.get("object_poster_url") or "")
 
     def _mj(self, net: Network, session: SessionState, action: str, params: list):
         """Yeni kuşağın `/api/mj` çağrısı. Uç bu sitede yoksa None, varsa yanıt dict'i."""
@@ -298,6 +299,22 @@ class DizipalNextAdapter:
                 found[key] = Episode(season=key[0], number=key[1], url=base + path,
                                      title=titles.get(path, ""))
 
+        # Sezon dizisi (selcukflix) sitenin kendi tam listesi: sezonlar farklı
+        # adres kökü kullanabiliyor (`the-boys` / `the-boys-c01`), bağlantısı
+        # aramanın verdiği slug'a uymayan sezon regex'te kayboluyordu.
+        for arr in _arrays(flat, "seasons"):
+            for block in arr:
+                if not isinstance(block, dict):
+                    continue
+                for e in block.get("episodes") or []:
+                    if not isinstance(e, dict):
+                        continue
+                    s, n, href = block.get("no"), e.get("n"), e.get("href")
+                    if s and n and href:
+                        found[(int(s), int(n))] = Episode(
+                            season=int(s), number=int(n), url=base + href,
+                            title=str(e.get("title") or ""))
+
         collect(flat + html)
         seen_seasons = {s for s, _ in found}
         for n in sorted({int(x) for x in season_re.findall(flat + html)} - seen_seasons):
@@ -371,6 +388,10 @@ class DizipalNextAdapter:
         html = net.get(episode.url, referer=base + "/",
                        headers=media_headers(base + "/")).text
         flat = _flat(html)
+        removed = (_page_player(html) or {}).get("copyright") if flat else None
+        if isinstance(removed, dict):
+            raise ExtractError(f"{self.name}: "
+                               f"{removed.get('text') or 'bu içerik telif nedeniyle kaldırılmış.'}")
         if flat:
             iframes = self._candidates_new(net, session, episode.url, html, flat)
         else:

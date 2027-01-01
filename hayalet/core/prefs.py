@@ -34,9 +34,20 @@ _CF_TTL = 24 * 3600
 _lock = threading.RLock()
 
 
+def _retry(fn):
+    """Windows'ta dosya başkasında açıkken os.replace (ve tersi, okuma)
+    PermissionError veriyor; save bunu yuttuğu için yazılan kayboluyordu."""
+    for _ in range(100):
+        try:
+            return fn()
+        except PermissionError:
+            time.sleep(0.005)
+    return fn()
+
+
 def load() -> dict:
     try:
-        return json.loads(_FILE.read_text(encoding="utf-8"))
+        return json.loads(_retry(lambda: _FILE.read_text(encoding="utf-8")))
     except Exception:
         return {}
 
@@ -45,7 +56,7 @@ def _write(data: dict) -> None:
     _FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = _FILE.with_name(f"{_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, _FILE)
+    _retry(lambda: os.replace(tmp, _FILE))
 
 
 def save(**kv) -> None:

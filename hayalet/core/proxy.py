@@ -89,6 +89,21 @@ def first_pts(data: bytes) -> float | None:
     return min(ilk.values()) if ilk else None
 
 
+def _looks_like_media(data: bytes) -> bool:
+    """Segment gövdesi medya mı? Boş ya da HTML/metin hata sayfasıysa False.
+
+    Biçim (TS/fMP4/AAC) kontrol edilmez — siteler farklı kapsayıcı kullanıyor;
+    yalnız CDN'in 200/hata koduyla döndürdüğü sayfa elenir.
+    """
+    if not data:
+        return False
+    head = bytes(data[:512]).lstrip().lower()
+    if head.startswith((b"<", b"{")) or b"<html" in head:
+        # Sahte resim başlığının ardında gerçek TS olabilir; 0x47 dizisi varsa medya.
+        return first_pts(bytes(data[:8192])) is not None
+    return True
+
+
 def add_timestamp_map(vtt: bytes, pts: float | None) -> bytes:
     """WebVTT'ye HLS X-TIMESTAMP-MAP ekler: altyazının 0'ı videonun `pts`'sine."""
     if pts is None or b"X-TIMESTAMP-MAP" in vtt[:400]:
@@ -744,6 +759,22 @@ loadStream(src);
 
 
 class HLSProxy:
+    @property
+    def vtt_pts(self) -> float | None:
+        """Videonun ilk PTS'si. Okuma sürüyorsa yalnız .vtt isteği bekler,
+        oynatmanın başlaması beklemez (ölçüldü: bazı CDN'lerde 8 sn)."""
+        value = self._vtt_pts
+        if hasattr(value, "result"):
+            try:
+                value = value.result(timeout=20)
+            except Exception:
+                value = None
+        return value
+
+    @vtt_pts.setter
+    def vtt_pts(self, value) -> None:
+        self._vtt_pts = value
+
     def __init__(self, session: SessionState, referer: str,
                  subtitle_url: str | None = None,
                  subtitle_referer: str | None = None):
@@ -765,7 +796,8 @@ class HLSProxy:
         self.subsync = {"ready": False, "offset": 0.0}
         # Videonun ilk PTS'si (sn). Verilirse servis edilen her .vtt'ye
         # X-TIMESTAMP-MAP eklenir (bkz. add_timestamp_map).
-        self.vtt_pts: float | None = None
+        # Değer ya sayı ya da onu arka planda okuyan bir Future (bkz. property).
+        self._vtt_pts = None
         # Dakika-dakika "kaldığın yerden devam": tarayıcı birkaç saniyede bir
         # /progress'e (currentTime, duration, nesil) bildirir; actions.watch bunu
         # prefs.json'a yazan (t, d, g) -> None imzalı bir callback'e bağlar. Proxy
@@ -1120,10 +1152,18 @@ class HLSProxy:
                     t0 = time.monotonic()
                     try:
                         r = self._fetch(real, timeout=60, stream=True, referer=referer)
+                        # curl-cffi 4xx/5xx'te hata fırlatmaz. CDN ara sıra sahte
+                        # 522/403 HTML'i döndürüyor; bunu 200 video/mp2t diye geçirmek
+                        # ExoPlayer'da ölümcül ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                        # veriyordu (yeniden deneyince düzelen oynatma hatası).
+                        if not 200 <= r.status_code < 300:
+                            raise ValueError(f"HTTP {r.status_code}")
                         buf = bytearray()
                         for chunk in r.iter_content(chunk_size=65536):
                             if chunk:
                                 buf += chunk
+                        if not _looks_like_media(buf):
+                            raise ValueError("segment medya değil (boş/HTML)")
                         # bytes(buf) her segmentin TAM bir kopyasını daha çıkarıyordu
                         # (izlerken saniyede birkaç MB boşa kopya); wfile bytearray alır.
                         data = buf

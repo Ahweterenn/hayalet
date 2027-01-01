@@ -135,3 +135,16 @@ def get_av_urls(net: Network, session: SessionState, master_url: str,
     tracks.sort(key=lambda t: not t.is_turkish)
 
     return video_url, tracks
+
+
+def list_all_variants(net: Network, session: SessionState, merged) -> list[Variant]:
+    """Ana master + varsa ek master'lar (ör. ayrı duran 4K), en yüksek başta."""
+    if getattr(merged, "kind", "hls") == "file":
+        return []       # düz MP4: varyant yok, m3u8 diye okumak dosyanın tamamını indirir
+    variants = list_variants(net, session, merged.video_master_url, merged.video_referer)
+    for url in getattr(merged, "extra_video_urls", ()):
+        try:
+            variants += list_variants(net, session, url, merged.video_referer)
+        except Exception:
+            pass
+    return sorted(variants, key=lambda v: (v.height, v.bandwidth), reverse=True)

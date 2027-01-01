@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -39,19 +41,33 @@ def _find_chrome() -> str:
         path = shutil.which(name)
         if path:
             return path
+    # Windows'ta Chrome PATH'e eklenmez; bilinen kurulum yerlerine bak.
+    for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        root = os.environ.get(var)
+        if root:
+            exe = Path(root, "Google", "Chrome", "Application", "chrome.exe")
+            if exe.is_file():
+                return str(exe)
     raise CfGrabError("Chrome/Chromium bulunamadı (google-chrome veya chromium kurulu olmalı).")
 
 
 def _headless_ua(chrome: str) -> str:
     """Bu Chrome'un normal (pencereli) halinin UA'sı; "Chrome/157.0.0.0" biçiminde
     (Chrome UA'da yalnız ana sürümü gösterir)."""
-    out = subprocess.run([chrome, "--version"], capture_output=True, text=True,
-                         timeout=10).stdout
-    m = re.search(r"(\d+)\.\d+", out)
-    if not m:
+    if sys.platform == "win32":
+        # Windows'ta chrome.exe --version yazı basmaz (tarayıcı açar); sürüm,
+        # exe'nin yanındaki "157.0.x.y" adlı klasörden okunur.
+        out = " ".join(p.name for p in Path(chrome).parent.glob("*.*.*.*"))
+        platform = "Windows NT 10.0; Win64; x64"
+    else:
+        out = subprocess.run([chrome, "--version"], capture_output=True, text=True,
+                             timeout=10).stdout
+        platform = "X11; Linux x86_64"
+    majors = [int(v) for v in re.findall(r"(\d+)(?:\.\d+)+", out)]
+    if not majors:
         raise CfGrabError(f"Chrome sürümü okunamadı: {out.strip()!r}")
-    return ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-            f"Chrome/{m.group(1)}.0.0.0 Safari/537.36")
+    return (f"Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{max(majors)}.0.0.0 Safari/537.36")
 
 
 def _devtools_ws(timeout: float = 20) -> str:

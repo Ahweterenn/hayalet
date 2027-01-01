@@ -12,3 +12,4 @@ from . import dizimay_adapter
 from . import dizibox_adapter
 from . import yabancidizi_adapter
 from . import animecix_adapter
+from . import reelix_adapter

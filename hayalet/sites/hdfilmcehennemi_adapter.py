@@ -534,9 +534,17 @@ def _poster(fragment: str, base_url: str) -> str:
     return poster_url_from_html(fragment, base_url)
 
 
+_IFRAME_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Sec-Fetch-Dest": "iframe",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+}
+
+
 class HDFCAdapter:
     name = "hdfilmcehennemi"
-    known_domain = "https://www.hdfilmcehennemi.nl"
+    known_domain = "https://www.hdfilmcehennemi.is"
     # rplayer mobil kimliğe yalnız düşük kaliteyi veriyor. Ölçüldü (2026-10-04,
     # aynı film): chrome_android/safari_ios -> "_,l,.urlset" (tek 480p varyant),
     # masaüstü dört kimlik -> "_,l,n,.urlset" (480p + 1080p).
@@ -817,7 +825,8 @@ class HDFCAdapter:
                                    "siteden açmayı dene.")
             raise ExtractError("hdfilmcehennemi: kaynak butonu (data-video) bulunamadı.")
 
-        embed_url = None
+        host = urlparse(session.base_url).netloc
+        embeds: list[str] = []
         for vid in video_ids:
             resp = net.get(f"{session.base_url}/video/{vid}/", referer=episode.url,
                            headers={"Content-Type": "application/json",
@@ -828,23 +837,29 @@ class HDFCAdapter:
                 continue
             html = (data.get("data") or {}).get("html") or ""
             src_m = re.search(r'data-src="([^"]+)"', html)
-            if not src_m:
-                continue
-            url = src_m.group(1)
-            if urlparse(url).netloc == urlparse(session.base_url).netloc:
-                embed_url = url
-                break                     # site-içi bulundu, harici alternatifleri dene(me)
-            if embed_url is None:
-                embed_url = url           # yalnızca site-içi hiç yoksa harici (.mobi) kullan
+            if src_m and src_m.group(1) not in embeds:
+                embeds.append(src_m.group(1))
 
-        if not embed_url:
+        if not embeds:
             raise ExtractError("hdfilmcehennemi: oynatıcı embed URL'si bulunamadı.")
+        # Site-içi önce, harici (.mobi) sonra; /__hdc/c/ ("Close") oynatıcısının
+        # yeni biçimi çözülemiyor, o yüzden en sona. İlk çözülen kaynak kazanır.
+        embeds.sort(key=lambda u: (urlparse(u).netloc != host, "/__hdc/c/" in u))
 
-        embed_html = net.get(embed_url, referer=episode.url).text
-        m3u8_url = _extract_master_url(embed_html)
-        subtitle_url = _extract_turkish_vtt(embed_html, embed_url)
-
-        _, tracks = get_av_urls(net, session, m3u8_url, embed_url, "best")
+        last_err: Exception | None = None
+        for embed_url in embeds:
+            try:
+                # /__hdc/ adresleri iframe başlıkları olmadan 403 veriyor (2027-01).
+                embed_html = net.get(embed_url, referer=episode.url,
+                                     headers=_IFRAME_HEADERS).text
+                m3u8_url = _extract_master_url(embed_html)
+                subtitle_url = _extract_turkish_vtt(embed_html, embed_url)
+                _, tracks = get_av_urls(net, session, m3u8_url, embed_url, "best")
+                break
+            except Exception as e:          # bu kaynak olmadıysa sıradaki
+                last_err = e
+        else:
+            raise last_err
         audios = [AudioSource(url=t.url, referer=embed_url, lang=(t.lang or "und"),
                              name=(t.name or "Ses"), is_turkish=t.is_turkish)
                  for t in tracks]

@@ -12,6 +12,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+from concurrent.futures import ThreadPoolExecutor
+
 from hayalet import config
 from hayalet.core import logs, subsync, utils
 from hayalet.core.extractor import StreamInfo
@@ -311,6 +313,16 @@ def _video_first_pts(net: Network, merged) -> float | None:
     return None
 
 
+def _first_pts_later(net: Network, session: SessionState, merged):
+    """`_video_first_pts`'i arka planda okur (Future). Kendi istemcisiyle:
+    curl-cffi istemcisi iki iş parçacığından aynı anda kullanılamaz."""
+    own = Network(session) if isinstance(net, Network) else net
+    ex = ThreadPoolExecutor(max_workers=1)
+    future = ex.submit(_video_first_pts, own, merged)
+    ex.shutdown(wait=False)
+    return future
+
+
 def _build_watch_master(proxy, net: Network, session: SessionState, merged,
                         sub_text: str | None = None):
     """Birleştirilmiş akıştan, proxy'de barındırılan sentetik HLS master URL'si
@@ -319,7 +331,7 @@ def _build_watch_master(proxy, net: Network, session: SessionState, merged,
     Aynı proxy içinde birden çok kez çağrılabilir (bölümden bölüme geçişte yeni
     master kurmak için) — bu yüzden watch()'tan ayrı bir yardımcıdır.
     """
-    from hayalet.core.m3u8_parser import list_variants
+    from hayalet.core.m3u8_parser import list_all_variants
     from hayalet.core.proxy import build_master_playlist, build_subs_playlist
 
     # Düz progressive dosya (ör. anime fansub MP4'ü): HLS değil → variant/proxy/
@@ -331,8 +343,7 @@ def _build_watch_master(proxy, net: Network, session: SessionState, merged,
 
     # Video kalite varyantları (kalite seçimi için); yoksa tek media playlist
     try:
-        variants = list_variants(net, session, merged.video_master_url,
-                                 merged.video_referer)
+        variants = list_all_variants(net, session, merged)
     except Exception:
         variants = []
     if variants:
@@ -341,6 +352,10 @@ def _build_watch_master(proxy, net: Network, session: SessionState, merged,
     else:
         vv = [(proxy.proxied(merged.video_master_url, "m3u8",
                              referer=merged.video_referer), 3000000, 0)]
+
+    # Oynatıcı hazırlıkta listedeki İLK kalitenin parçasını indiriyor (Media3,
+    # CODECS yoksa): 4K başta olursa açılış onu bekler. 1080p üstü sona.
+    vv.sort(key=lambda v: v[2] > 1080)
 
     audios = [(proxy.proxied(a.url, "m3u8", referer=a.referer),
                a.name, a.lang, a.is_default) for a in merged.audios]
@@ -358,7 +373,7 @@ def _build_watch_master(proxy, net: Network, session: SessionState, merged,
             # Altyazının 0'ı videonun ilk PTS'sine eşlensin (X-TIMESTAMP-MAP).
             # Yoksa oynatıcı tahmin ediyor: ölçüldü, hls.js'te 1,4 sn, Media3'te
             # ~0,7 sn erken. Bölüme özgü, her yeni bölümde yeniden okunur.
-            proxy.vtt_pts = _video_first_pts(net, merged)
+            proxy.vtt_pts = _first_pts_later(net, session, merged)
         subs_local = proxy.virtual(build_subs_playlist(vtt), "m3u8")
         subtitle = (subs_local, "Türkçe", "tr")
 
@@ -562,9 +577,8 @@ def download(session: SessionState, net: Network, merged, title: str,
     # elle çözüp veriyoruz (list_variants çözünürlüğe göre azalan sıralı).
     video_url = merged.video_master_url
     try:
-        from hayalet.core.m3u8_parser import list_variants
-        _vars = list_variants(net, session, merged.video_master_url,
-                              merged.video_referer)
+        from hayalet.core.m3u8_parser import list_all_variants
+        _vars = list_all_variants(net, session, merged)
         if _vars:
             video_url = _vars[0].url
     except Exception:

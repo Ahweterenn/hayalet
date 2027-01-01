@@ -39,7 +39,9 @@ class FullhdfilmizleseneAdapter:
             
             slug = urlparse(url).path.strip("/")
             
-            poster = _poster(fragment, self.known_domain)
+            # Afiş <a>'nın içinde değil, aynı <li>'nin devamında; büyüğü "film-lg".
+            poster = _poster(resp.text[m.end():].split("</li>", 1)[0],
+                             self.known_domain).replace("/poster/film/", "/poster/film-lg/")
             results.append(Series(
                 name=title,
                 slug=slug,

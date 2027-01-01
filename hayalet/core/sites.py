@@ -283,7 +283,19 @@ def search_site(adapter: SiteAdapter, net: Network, session: SessionState,
 # filmleri (Sıfır Bir, Adana İşi…) hiçbir şekilde erişilemiyordu. Artık tekrar
 # asıl yerinde, birleştirme anında çözülüyor: iki kaynakta da varsa tercih
 # edilen site kazanır, tek kaynakta varsa o kayıt olduğu gibi kalır.
-_PREFERRED_SITE = {True: "hdfilmcehennemi", False: "dizipal"}  # is_movie -> site
+# is_movie -> öncelik sırası; listede olmayan site en sona, geliş sırasıyla.
+_PRIORITY = {
+    True: ("hdfilmcehennemi", "fullhdfilmizlesene", "dizipal"),
+    False: ("dizipal", "selcukflix", "diziyou", "dizibox"),
+}
+# Hiç birleştirilmeyen site: reelix'in satırı hep ayrı görünür, çünkü 4K'sı için
+# elle seçilebilmeli ama Türkçe dublajı her yapımda olmadığından öne de geçmemeli.
+_OWN_ROW = {"reelix"}
+
+
+def _priority(site: str, movie: bool) -> int:
+    order = _PRIORITY[movie]
+    return order.index(site) if site in order else len(order)
 
 
 def _dedupe_cross_site(results: list[Series]) -> list[Series]:
@@ -301,7 +313,7 @@ def _dedupe_cross_site(results: list[Series]) -> list[Series]:
     for r in results:
         movie = bool(catalog.is_movie(r))
         ks = {(movie, k) for k in q.keys(r.name)}
-        if not ks:
+        if not ks or r.site in _OWN_ROW:
             groups.append([set(), r])
             continue
         idx = next((where[k] for k in ks if k in where), None)
@@ -310,13 +322,43 @@ def _dedupe_cross_site(results: list[Series]) -> list[Series]:
             idx = len(groups) - 1
         else:
             groups[idx][0] |= ks
-            want = _PREFERRED_SITE.get(movie)
-            # Tercih edilen kaynak sonradan geldiyse onunla değiştir.
-            if r.site == want and groups[idx][1].site != want:
+            # Daha öncelikli kaynak sonradan geldiyse onunla değiştir.
+            if _priority(r.site, movie) < _priority(groups[idx][1].site, movie):
                 groups[idx][1] = r
         for k in ks:
             where.setdefault(k, idx)
     return [g[1] for g in groups]
+
+
+def movie_fallback(contexts: dict[str, tuple[Network, SessionState]], series: Series):
+    """Seçilen sitede açılmayan filmi öteki sitelerde öncelik sırasıyla dener.
+
+    Yanlış film açmamak için eşleşme sıkı: başlık anahtarı ortak olmalı, iki
+    tarafta da yıl varsa aynı olmalı. Dönüş: (merged, net, session) ya da None.
+    """
+    keys = q.keys(series.name)
+    others = sorted((n for n in contexts if n != series.site),
+                    key=lambda n: _priority(n, True))
+    for name in others:
+        net, session = contexts[name]
+        net = Network(session)      # paylaşılan istemci başka iş parçacığında olabilir
+        adapter = SITES[name]
+        try:
+            for hit in adapter.search(net, session, series.name):
+                if not (catalog_is_movie(hit) and q.keys(hit.name) & keys):
+                    continue
+                if series.year and hit.year and series.year[:4] != hit.year[:4]:
+                    continue
+                episode = adapter.get_episodes(net, session, hit)[0]
+                return adapter.build_stream(net, session, episode, hit), net, session
+        except Exception:
+            continue
+    return None
+
+
+def catalog_is_movie(series: Series) -> bool:
+    from hayalet.core import catalog
+    return bool(catalog.is_movie(series))
 
 
 def search_all(contexts: dict[str, tuple[Network, SessionState]], query: str) -> list[Series]:

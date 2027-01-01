@@ -56,6 +56,10 @@ def media_headers(referer: str | None) -> dict:
         origin = origin_of(referer)
         if origin:
             h["Origin"] = origin
+        # VidBolt CDN'i (reelix) bu başlıklar olmadan 404 veriyor (ölçüldü).
+        if origin == "https://vidbolt.xyz":
+            h.update({"Accept": "*/*", "Sec-Fetch-Dest": "empty",
+                      "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "cross-site"})
     return h
 
 
@@ -117,6 +121,10 @@ class Network:
                  retries: int | None = None, timeout: int | None = None, **kwargs):
         headers = dict(kwargs.pop("headers", {}) or {})
         headers.setdefault("Referer", referer or self.session.referer)
+        # VidBolt CDN'i yalın isteğe 404 veriyor: her istek tarayıcı gibi gitsin.
+        if (headers["Referer"] or "").startswith("https://vidbolt.xyz/"):
+            for k, v in media_headers(headers["Referer"]).items():
+                headers.setdefault(k, v)
 
         # `retries`/`timeout` yalnızca "bu istek zaten büyük ihtimalle boşa
         # gidecek" durumlar için (bkz. resolver domain taraması: olmayan bir

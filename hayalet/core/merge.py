@@ -43,6 +43,8 @@ class MergedStream:
     # kanalı/variant yoktur; CDN genelde açıktır → tarayıcı native oynatır, indirme
     # ffmpeg ile doğrudan kopyalar. Bkz. actions._build_watch_master / download.
     kind: str = "hls"
+    # video_master_url'de olmayan ek kalite master'ları (ör. ayrı duran 4K).
+    extra_video_urls: tuple[str, ...] = ()
 
 
 def _resolve(net, session, bolum_url):

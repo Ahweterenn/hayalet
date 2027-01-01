@@ -36,6 +36,7 @@ from hayalet import config, sites  # noqa: F401 — sites: adapter'ları kaydett
 from hayalet.core import (actions, catalog, extractor, logs, m3u8_parser, menu,
                          personas, prefs, resolver, utils, verifier)
 from hayalet.core.network import Network
+from hayalet.core.query import keys as title_keys
 from hayalet.core.session import SessionState
 from hayalet.core.sites import SITES, search_site
 
@@ -174,9 +175,10 @@ def _run_downloads(net, session, adapter, series, eps, out_dir, contexts=None):
                     f"Çözülüyor: {ep.label}" if attempt == 0
                     else f"Tekrar deneniyor: {ep.label}"))
                 try:
-                    merged = adapter.build_stream(net, session, ep, series)
-                    
-                    v_ok, v_err = verifier.verify_episode(net, series.name, ep.season, ep.number, merged)
+                    merged, m_net, m_session = _resolve_stream(
+                        contexts, net, session, adapter, series, ep, out=progress.console)
+
+                    v_ok, v_err = verifier.verify_episode(m_net, series.name, ep.season, ep.number, merged)
                     if not v_ok:
                         progress.stop()
                         
@@ -186,9 +188,9 @@ def _run_downloads(net, session, adapter, series, eps, out_dir, contexts=None):
                             new_m, new_a, new_n, new_s = _try_fallback(contexts, series, ep, adapter.name)
                             if new_m:
                                 progress.console.print(f"[green]✔ Tam bölüm bulundu:[/] {new_a.name}")
-                                merged = new_m
+                                merged, m_net, m_session = new_m, new_n, new_s
                                 v_ok = True
-                                
+
                         if not v_ok:
                             if not contexts or len(contexts) <= 1:
                                 progress.console.print(f"[bold red]⚠ UYARI ({ep.label}):[/] {v_err}")
@@ -199,7 +201,7 @@ def _run_downloads(net, session, adapter, series, eps, out_dir, contexts=None):
                                 break
                         progress.start()
                         
-                    rc = actions.download(session, net, merged, title, out_dir=out_dir,
+                    rc = actions.download(m_session, m_net, merged, title, out_dir=out_dir,
                                           progress=progress, task_id=cur)
                 except extractor.ExtractError as e:
                     progress.console.print(f"[yellow]Atlandı[/] {ep.label}: {e}")
@@ -317,8 +319,9 @@ def _movie_flow(net, session, adapter, series, ep, contexts=None) -> bool:
         if act == "watch":
             console.print(f"[cyan]Kaynak çözülüyor:[/] {series.name}")
             try:
-                merged = adapter.build_stream(net, session, ep, series)
-                actions.watch(session, net, merged, series.name)
+                merged, m_net, m_session = _resolve_stream(
+                    contexts, net, session, adapter, series, ep)
+                actions.watch(m_session, m_net, merged, series.name)
             except extractor.ExtractError as e:
                 console.print(f"[red]Hata:[/] {e}")
         elif act == "download":
@@ -330,28 +333,37 @@ def _movie_flow(net, session, adapter, series, ep, contexts=None) -> bool:
 
 
 def _try_fallback(contexts: dict, series, ep, skip_site: str):
-    """Diğer sitelerde aynı dizinin aynı bölümünü arayıp, tam süreli kaynağı bulmaya çalışır."""
+    """Diğer sitelerde aynı filmi ya da aynı bölümü arayıp çalışan kaynak bulur."""
     if not contexts or len(contexts) <= 1: return None, None, None, None
+
+    movie = catalog.is_movie(series)
+    wanted = title_keys(series.name)
+
+    def same_title(s) -> bool:
+        if catalog.is_movie(s) != movie or not (title_keys(s.name) & wanted):
+            return False
+        return not (s.year and series.year and s.year != series.year)   # yeniden çevrim
 
     def check_site(site_name, f_net, f_session):
         if site_name == skip_site: return None
         f_adapter = SITES[site_name]
         try:
-            results = f_adapter.search(f_net, f_session, series.name)
-            if not results: return None
-            f_series = next((s for s in results if s.name.lower() == series.name.lower()), None)
+            results = search_site(f_adapter, f_net, f_session, series.name)
+            f_series = next((s for s in results if same_title(s)), None)
             if not f_series: return None
-            
+
             f_episodes = f_adapter.get_episodes(f_net, f_session, f_series)
-            f_ep = catalog.match_episode(f_episodes, ep.season, ep.number)
+            # match_episode kullanılmaz: sezon tutmazsa başka sezonun bölümünü verir.
+            f_ep = next((e for e in f_episodes if movie or
+                         (e.season, e.number) == (ep.season, ep.number)), None)
             if not f_ep: return None
-            
+
             f_merged = f_adapter.build_stream(f_net, f_session, f_ep, f_series)
-            ok, err = verifier.verify_episode(f_net, series.name, ep.season, ep.number, f_merged)
-            if ok:
+            if movie or verifier.verify_episode(f_net, series.name, ep.season,
+                                                ep.number, f_merged)[0]:
                 return f_merged, f_adapter, f_net, f_session
-        except Exception:
-            pass
+        except Exception as e:
+            logs.log.debug("yedek site %s: %s", site_name, e)
         return None
 
     import concurrent.futures
@@ -365,6 +377,24 @@ def _try_fallback(contexts: dict, series, ep, skip_site: str):
         return None, None, None, None
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
+
+
+def _resolve_stream(contexts, net, session, adapter, series, ep, out=console):
+    """Kaynağı çözer; bu sitede hata çıkarsa diğer siteleri dener.
+
+    Dönüş: (merged, net, session) — net/session kaynağı veren siteye aittir.
+    Hiçbir sitede bulunamazsa ilk hata ExtractError olarak yükselir."""
+    try:
+        return adapter.build_stream(net, session, ep, series), net, session
+    except Exception as e:
+        logs.log.warning("kaynak çözülemedi %s (%s): %s", series.name, adapter.name, e)
+        if contexts and len(contexts) > 1:
+            out.print(f"[yellow]{adapter.name} açılmadı, diğer sitelerde aranıyor…[/]")
+            merged, f_adapter, f_net, f_session = _try_fallback(contexts, series, ep, adapter.name)
+            if merged:
+                out.print(f"[green]✔ Bulundu:[/] {f_adapter.name}")
+                return merged, f_net, f_session
+        raise extractor.ExtractError(str(e)) from e
 
 
 def _watch_flow(net, session, adapter, series, episodes, start_ep, contexts=None) -> None:
@@ -400,7 +430,7 @@ def _watch_flow(net, session, adapter, series, episodes, start_ep, contexts=None
             if not nxt:
                 return None                        # dizinin sonu
             try:
-                merged = adapter.build_stream(net, session, nxt, series)
+                merged, _, _ = _resolve_stream(contexts, net, session, adapter, series, nxt)
             except extractor.ExtractError as e:
                 logs.log.warning("izleme sonraki atlandı %s: %s", nxt.label, e)
                 cur = nxt                          # ölü kaynak → bir sonrakini dene
@@ -424,14 +454,17 @@ def _watch_flow(net, session, adapter, series, episodes, start_ep, contexts=None
             _save_resume(series, state["ep"], position=t, duration=d)
 
     console.print(f"[cyan]Kaynak çözülüyor:[/] {start_ep.label}")
+    # play_*: oynatılan kaynağın sitesi. adapter/net/session değişmez, çünkü
+    # sonraki bölümler yine seçilen sitenin bölüm listesinden çözülür.
     try:
-        merged = adapter.build_stream(net, session, start_ep, series)
+        merged, play_net, play_session = _resolve_stream(
+            contexts, net, session, adapter, series, start_ep)
     except extractor.ExtractError as e:
         console.print(f"[red]Hata:[/] {e}")
         return
 
     console.print("[dim]Bölüm süresi doğrulanıyor...[/dim]")
-    v_ok, v_err = verifier.verify_episode(net, series.name, start_ep.season, start_ep.number, merged)
+    v_ok, v_err = verifier.verify_episode(play_net, series.name, start_ep.season, start_ep.number, merged)
     if not v_ok:
         if contexts and len(contexts) > 1:
             console.print(f"[bold red]⚠ UYARI:[/] {v_err}")
@@ -439,10 +472,7 @@ def _watch_flow(net, session, adapter, series, episodes, start_ep, contexts=None
             new_m, new_a, new_n, new_s = _try_fallback(contexts, series, start_ep, adapter.name)
             if new_m:
                 console.print(f"[green]✔ Tam bölüm bulundu:[/] {new_a.name}")
-                merged = new_m
-                adapter = new_a
-                net = new_n
-                session = new_s
+                merged, play_net, play_session = new_m, new_n, new_s
                 v_ok = True
 
         if not v_ok:
@@ -458,7 +488,7 @@ def _watch_flow(net, session, adapter, series, episodes, start_ep, contexts=None
                       f"{int(resume_at) // 60:02d}:{int(resume_at) % 60:02d}[/dim]")
     _save_resume(series, start_ep)
     has_next = catalog.next_episode(episodes, start_ep) is not None
-    actions.watch(session, net, merged, f"{series.name} · {start_ep.label}",
+    actions.watch(play_session, play_net, merged, f"{series.name} · {start_ep.label}",
                   advance=advance if has_next else None,
                   resume_at=resume_at, on_progress=on_progress)
 
@@ -500,7 +530,7 @@ def run_interactive(contexts: dict):
 
         # Film: sezon/bölüm yok — sade İzle/İndir menüsü (bkz. _movie_flow).
         if catalog.is_movie(series):
-            if _movie_flow(net, session, adapter, series, episodes[0]):
+            if _movie_flow(net, session, adapter, series, episodes[0], contexts=contexts):
                 return                                 # çıkış
             continue                                   # yeni arama
 

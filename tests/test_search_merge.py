@@ -93,3 +93,9 @@ def test_farkli_yapimlar_birlestirilmez():
 
 def test_bos_liste():
     assert sites._dedupe_cross_site([]) == []
+
+
+def test_oncelik_sirasi_cevap_sirasindan_bagimsiz():
+    for sira in (["reelix", "diziyou", "selcukflix"], ["selcukflix", "diziyou", "reelix"]):
+        rows = sites._dedupe_cross_site([_s("Dark", site) for site in sira])
+        assert sorted(_names(rows)) == [("Dark", "reelix"), ("Dark", "selcukflix")]
